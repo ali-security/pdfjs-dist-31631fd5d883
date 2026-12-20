@@ -1,0 +1,163 @@
+# Authored by the sealer: mozilla/pdfjs-dist has no GitHub Actions CI.
+# pdfjs-dist is the prebuilt output of mozilla/pdf.js (`gulp dist`), published
+# with `npm publish` straight from this repo, so the build is `npm pack`.
+# The tests are pdf.js's own `gulp unittestcli` jasmine suite (the specs ship
+# here as lib/test/unit), run against this repo's lib/ instead of a rebuilt one,
+# with the test PDFs, cmaps and clitests.json taken from the pdf.js commit this
+# dist was generated from.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Jasmine --filter regex selecting the specs to run (empty = full suite)
+        required: false
+        default: ''
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2018-04-08T14%3A19%3A59.440000Z@time-machines-npm.sealsecurity.io/
+  PDFJS_COMMIT: 2275485ceca6f2fc87dc0f9d50216fdc751f146f
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 6.9.4
+      - name: Install npm 4.1.2 (the release's packer)
+        run: npm install -g npm@4.1.2
+      - name: Carry the lib/ fixes into the prebuilt build/ bundles
+        # Sealed patches carry source fixes in lib/ only: build/ and *.min.js are
+        # excluded from them. build/pdf.js and build/pdf.worker.js bundle the same
+        # babel output as lib/ (one webpack module per lib/ file, require() rewritten
+        # to __w_pdfjs_require__()), so every lib/ change against the published
+        # release is replayed onto the bundle(s) embedding that file, and the .min.js
+        # files are re-minified with the release's uglify-es settings (pdf.js gulpfile
+        # `minified-post`).
+        run: |
+          set -eu
+          T="$RUNNER_TEMP/seal-bundles"
+          mkdir -p "$T"
+          (cd "$T" && npm pack pdfjs-dist@2.0.487 > /dev/null && tar xzf pdfjs-dist-2.0.487.tgz)
+          P="$T/package"
+          for f in $(cd lib && find . -name '*.js' ! -path './test/*' | sort); do
+            if diff -u "$P/lib/$f" "lib/$f" > "$T/lib.diff"; then continue; fi
+            applied=
+            for b in pdf.js pdf.worker.js; do
+              if patch --dry-run --batch --forward --fuzz=0 "build/$b" < "$T/lib.diff" > /dev/null; then
+                echo "lib/$f -> build/$b"
+                patch --batch --forward --fuzz=0 --no-backup-if-mismatch "build/$b" < "$T/lib.diff"
+                applied=1
+              fi
+            done
+            if [ -z "$applied" ]; then
+              echo "::error::lib/$f changes apply to neither build/pdf.js nor build/pdf.worker.js"
+              exit 1
+            fi
+          done
+          (cd "$T" && npm install --no-save uglify-es@^3.3.9 node-ensure@^0.0.0 > /dev/null)
+          NODE_PATH="$T/node_modules" SEAL_PRISTINE="$P" node -e '
+            var fs = require("fs");
+            var UglifyES = require("uglify-es");
+            var P = process.env.SEAL_PRISTINE;
+            [["pdf.js", "pdf.min.js", {}],
+             ["pdf.worker.js", "pdf.worker.min.js", { compress: { sequences: false } }]].forEach(function (job) {
+              function minify(file) {
+                var result = UglifyES.minify(fs.readFileSync(file, "utf8"), JSON.parse(JSON.stringify(job[2])));
+                if (result.error) { throw result.error; }
+                return result.code;
+              }
+              if (minify(P + "/build/" + job[0]) !== fs.readFileSync(P + "/build/" + job[1], "utf8")) {
+                throw new Error("uglify-es does not reproduce the published build/" + job[1]);
+              }
+              if (fs.readFileSync("build/" + job[0], "utf8") !== fs.readFileSync(P + "/build/" + job[0], "utf8")) {
+                fs.writeFileSync("build/" + job[1], minify("build/" + job[0]));
+                console.log("re-minified build/" + job[1]);
+              }
+            });
+            ["pdf.js", "pdf.min.js", "pdf.worker.js", "pdf.worker.min.js"].forEach(function (f) {
+              require(process.cwd() + "/build/" + f);
+            });
+          '
+          git status --short
+      - name: Pack
+        run: |
+          node --version
+          npm --version
+          npm pack
+          tar tzf pdfjs-dist-*.tgz | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfjs-dist-tgz
+          path: pdfjs-dist-*.tgz
+          if-no-files-found: error
+
+  unittestcli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 6.9.4 = runtime the release was packed with; 9.11.1 = Travis `node: node`
+        # (latest Node) on the pdf.js release date.
+        node-version: ['6.9.4', '9.11.1']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Cache pdf.js test fixtures
+        id: fixtures
+        uses: actions/cache@v4
+        with:
+          path: pdfjs
+          key: pdfjs-fixtures-${{ env.PDFJS_COMMIT }}
+      - name: Fetch pdf.js test fixtures at the release commit
+        if: steps.fixtures.outputs.cache-hit != 'true'
+        run: |
+          git init -q pdfjs
+          cd pdfjs
+          git remote add origin https://github.com/mozilla/pdf.js
+          git fetch -q --depth 1 origin "$PDFJS_COMMIT"
+          git checkout -q FETCH_HEAD
+          rm -rf .git
+      - name: Use the dist's lib/ (and its external/streams polyfill) as build/
+        run: |
+          rm -rf pdfjs/build
+          mkdir -p pdfjs/build
+          cp -r dist/lib pdfjs/build/lib
+          # lib/shared/streams_polyfill.js requires ../../external/streams/streams-lib
+          cp -r dist/external pdfjs/build/external
+      - name: Mark the timing-dependent progress spec pending (harness copy only)
+        # lib/test ships in the tarball, so the exclusion is applied to the test
+        # harness copy, never to the packaged file. Under jasmine's random order the
+        # first onProgress event can arrive before the content length is known
+        # (loaded/total is NaN), failing `expect(loaded / total > 0)` — seen once on
+        # the Node 6.9.4 leg, not reproducible with the same seed locally.
+        run: |
+          f=pdfjs/build/lib/test/unit/api_spec.js
+          sed -i "s|it('creates pdf doc from URL', function (done) {|&\n      pending('Seal: timing race - first onProgress may precede the known content length on CI runners');|" "$f"
+          grep -n "Seal: timing race" "$f"
+      - name: Let Node 8 and 9 reach the npm time machine
+        shell: bash
+        run: echo "if (/^v(8\.([6-9]|\d\d)|9)\./.test(process.version)) require('tls').DEFAULT_ECDH_CURVE = 'auto';" > "$RUNNER_TEMP/seal-node-curve.js"
+      - name: Install test dependencies (pdf.js devDependency ranges)
+        working-directory: pdfjs
+        env:
+          NODE_OPTIONS: --require ${{ runner.temp }}/seal-node-curve.js
+        run: |
+          # Only the runtime deps the unit tests need; pdf.js's package.json would
+          # pull its whole gulp/webpack/babel toolchain, which builds nothing here.
+          rm -rf node_modules package.json package-lock.json
+          npm install --no-save --no-package-lock jasmine@^3.1.0 jasmine-core@^3.1.0 core-js@^2.5.4 node-ensure@^0.0.0
+      - name: gulp unittestcli (jasmine)
+        working-directory: pdfjs
+        run: |
+          node --version
+          node_modules/.bin/jasmine JASMINE_CONFIG_PATH=test/unit/clitests.json ${{ inputs.test-filter && format('--filter={0}', inputs.test-filter) || '' }}
